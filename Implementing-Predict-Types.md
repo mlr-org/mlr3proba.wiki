@@ -14,8 +14,8 @@ learn$predict_types
 ```
 
 In `mlr3proba`, `predict_type` is ignored. All learners return as many
-predict types as possible. The three possibilities are `lp`, `crank`,
-and `distr`.
+predict types as possible. The four possibilities are `lp`, `crank`,
+`response`, and `distr`.
 
   - `lp` - Linear Predictor. Also known as the ‘link’ or sometimes
     ‘prognostic index’ of a model. Many linear survival models can be
@@ -30,6 +30,9 @@ and `distr`.
     \(2\) for patient \(i\) patient, and \(1\) for patient \(j\),
     implies that \(i\) is more likely to die. The exact value of the
     prediction does not matter, only the ranking.
+  - `response` - Survival Time. Some (very few) learners can make a
+    prediction of the survival time as a single number (i.e. not a
+    distribution). This may have to be transformed from an `lp`.
   - `distr` - Survival Distribution. Optimally a survival learner will
     return a survival distribution. This is the probability distribution
     representing the random value, \(T\), which is the time until the
@@ -39,17 +42,20 @@ and `distr`.
 ### Examples
 
 ``` r
+set.seed(5)
 task = tgen("simsurv")$generate(5)
 
 # lp
 lrn("surv.coxph")$train(task)$predict(task)$lp
-#> Warning in fitter(X, Y, istrat, offset, init, control, weights = weights, : Ran
-#> out of iterations and did not converge
-#> [1]  166.8280  182.7763  203.0926  218.8385 -771.5354
+#> [1] -1.2133139  0.1874231  2.6211704 -0.8031067 -0.7921728
 
 # crank
 lrn("surv.svm")$train(task)$predict(task)$crank
-#> [1] 4.180766 4.172511 4.163610 4.169277 4.173419
+#> [1] 3.037492 3.039867 2.811582 2.952089 2.994166
+
+# response
+lrn("surv.parametric")$train(task)$predict(task)$response
+#> [1] 5.534422 2.458467 1.219538 4.765263 4.889596
 
 # distr
 lrn("surv.kaplan")$train(task)$predict(task)$distr
@@ -74,10 +80,8 @@ PH
 
 ``` r
 fit <- survival::coxph(survival::Surv(eventtime, status) ~ ., task$data())
-#> Warning in fitter(X, Y, istrat, offset, init, control, weights = weights, : Ran
-#> out of iterations and did not converge
 predict(fit,type="lp")
-#> [1]  166.8280  182.7763  203.0926  218.8385 -771.5354
+#> [1] -1.2133139  0.1874231  2.6211704 -0.8031067 -0.7921728
 ```
 
 Different learners use different names to refer to the linear predictor.
@@ -87,14 +91,15 @@ Below are some examples
   - `link`
   - `lin.pred`
   - `risk`
+  - `linear`
 
 `risk` should be checked carefully against the relevant documentation,
 as it could refer to `lp`, `exp(lp)` or a different risk altogether.
 
 ### Example: Cox PH
 
-Ignoring `crank` and `distr` for now, implementing `lp` in `surv.coxph`
-is demonstrated below in the corresponding `predict_internal` function.
+Implementing `lp` in `surv.coxph` is demonstrated below in the
+corresponding `predict_internal` function.
 
 ``` r
 predict_internal = function(task) {
@@ -102,6 +107,34 @@ predict_internal = function(task) {
       lp = predict(self$model, type = "lp", newdata = newdata)
       PredictionSurv$new(task = task, lp = lp)
     }
+```
+
+## Implementing response
+
+Currently only `surv.parametric` and `surv.svm` can make predictions for
+the survival time, although documentation in `surv.svm` makes it unclear
+which model returns a survival time, and as such this is not included
+for now. Usually, some knowledge of the field is required to return the
+survival time as it may not be explictly stated in the documentation.
+The example below is with `surv.parametric`, not that only an AFT model
+can return `response`, and this is defined as \(exp(lp)\).
+
+### Example: AFT Parametric
+
+Implementing `response` in `surv.parametric` is demonstrated below in
+the corresponding `predict_internal` function.
+
+``` r
+predict_internal = function(task) {
+  pv = self$param_set$get_values(tags = "predict")
+  pred = invoke(predict_survreg, object = self$model, task = task, .args = pv)
+  
+  if(self$param_set$values$type == "aft"){
+    return(PredictionSurv$new(task = task, distr = pred$distr, crank = pred$lp, lp = pred$lp,
+                              response = exp(pred$lp)))
+    
+  }
+}
 ```
 
 ## Implementing distr
@@ -121,8 +154,7 @@ example.
 ### Example: WeightedDiscrete Implementation - Ranger
 
 The example below demonstrates using the `WeightedDiscrete` distribution
-in `distr6` to return `distr` in `surv.ranger`. `crank` and `lp` are
-ignored for now.
+in `distr6` to return `distr` in `surv.ranger`.
 
 ``` r
 predict_internal = function(task) {
@@ -170,18 +202,19 @@ adistr = distr[1]
 # View the underlying model table (of course a user wouldn't usually do this)
 adistr$.__enclos_env__$private$.data
 #>           x       cdf       pdf
-#> 1: 3.342695 0.1763421 0.1763421
-#> 2: 3.806621 0.3515908 0.1752487
-#> 3: 3.942081 0.5301304 0.1785395
-#> 4: 5.000000 0.5301304 0.0000000
+#> 1: 1.144274 0.1713853 0.1713853
+#> 2: 1.439678 0.3450087 0.1736234
+#> 3: 2.594023 0.5235853 0.1785766
+#> 4: 4.619397 0.6897779 0.1661925
+#> 5: 5.000000 0.6897779 0.0000000
 
 # Note how the `x` values correspond with the observed time-points
 task$truth()
-#> [1] 5.000000+ 3.942081  3.806621  3.342695  5.000000+
+#> [1] 1.439678  2.594023  1.144274  4.619397  5.000000+
 # And the `cdf` corresponds to the predictions from `ranger`
 set.seed(1)
 1 - predict(learn$model, data = task$data())$survival[1,]
-#> [1] 0.1763421 0.3515908 0.5301304 0.5301304
+#> [1] 0.1713853 0.3450087 0.5235853 0.6897779 0.6897779
 ```
 
 ## Implementing crank
@@ -193,14 +226,17 @@ linear predictor) or some arbitrary value without meaning that is used
 solely as a rank. The `crank` return type captures all these
 possibilities by being simply defined as some continous rank used to
 represent a relative risk. A `crank` is always returned in `mlr3proba`,
-and there are three possible ways to derive it:
+and there are four possible ways to derive it, the list below is in
+order of decreasing priority:
 
 1.  If a learner explicitly predicts a continuous rank, then `crank` is
     this prediction. The only example of this that could be found
     to-date is `surv.svm`.
 2.  If a learner returns an `lp`, and no other ranking, then `crank =
     lp`.
-3.  If a learner returns a `distr` and no `lp`, then `crank =
+3.  If a learner returns a `response`, and no `lp`, then `crank =
+    response`.
+4.  If a learner returns a `distr` and no `response`, then `crank =
     distr$mean()`.
 
 If a user prefers a different method to estimate the `crank`, they can
@@ -267,10 +303,10 @@ efficient.
 ``` r
 p = lrn("surv.randomForestSRC")$train(task)$predict(task)
 p$crank
-#> [1] 2.035317 2.035317 2.035317 2.035317 2.035317
+#> [1] 1.72578 1.72578 1.72578 1.72578 1.72578
 p$distr$mean()
 #>    WeightDisc1 WeightDisc2 WeightDisc3 WeightDisc4 WeightDisc5
-#> 1:    2.035317    2.035317    2.035317    2.035317    2.035317
+#> 1:     1.72578     1.72578     1.72578     1.72578     1.72578
 ```
 
 If a numerical imputation of the mean is required, then make sure the
