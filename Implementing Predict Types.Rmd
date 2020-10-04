@@ -1,6 +1,6 @@
 ---
 title: "Implementing Predict Types"
-output: html_document
+output: github_document
 ---
 
 ```{r setup, include=FALSE}
@@ -24,15 +24,17 @@ learn$predict_type
 learn$predict_types
 ```
 
-In `mlr3proba`, `predict_type` is ignored. All learners return as many predict types as possible. The three possibilities are `lp`, `crank`, and `distr`.
+In `mlr3proba`, `predict_type` is ignored. All learners return as many predict types as possible. The four possibilities are `lp`, `crank`, `response`, and `distr`.
 
 * `lp` - Linear Predictor. Also known as the 'link' or sometimes 'prognostic index' of a model. Many linear survival models can be represented as a GLM in the form $\mathbb{E}[Y] = \beta X$, where $\beta$ are the model coefficients and $X$ are the features. The linear predictor is given by $\hat{\beta} X$, where $\hat{\beta}$ is the fitted model coefficients.
 * `crank` - Continuous Ranking. Many survival models make a 'relative risk' prediction. These predictions are a single number that compare the observations within a sample for their relative risk to each other of the event taking place. For example a relative risk of $2$ for patient $i$ patient, and $1$ for patient $j$, implies that $i$ is more likely to die. The exact value of the prediction does not matter, only the ranking.
+* `response` - Survival Time. Some (very few) learners can make a prediction of the survival time as a single number (i.e. not a distribution). This may have to be transformed from an `lp`.
 * `distr` - Survival Distribution. Optimally a survival learner will return a survival distribution. This is the probability distribution representing the random value, $T$, which is the time until the event occurs. These are implemented using [distr6](https://alan-turing-institute.github.io/distr6/).
 
 ### Examples
 
 ```{r}
+set.seed(5)
 task = tgen("simsurv")$generate(5)
 
 # lp
@@ -40,6 +42,9 @@ lrn("surv.coxph")$train(task)$predict(task)$lp
 
 # crank
 lrn("surv.svm")$train(task)$predict(task)$crank
+
+# response
+lrn("surv.parametric")$train(task)$predict(task)$response
 
 # distr
 lrn("surv.kaplan")$train(task)$predict(task)$distr
@@ -64,13 +69,14 @@ Different learners use different names to refer to the linear predictor. Below a
 * `link`
 * `lin.pred`
 * `risk`
+* `linear`
 
 `risk` should be checked carefully against the relevant documentation, as it could refer to `lp`, `exp(lp)` or a different risk altogether.
 
 
 ### Example: Cox PH
 
-Ignoring `crank` and `distr` for now, implementing `lp` in `surv.coxph` is demonstrated below in the corresponding `predict_internal` function.
+Implementing `lp` in `surv.coxph` is demonstrated below in the corresponding `predict_internal` function.
 
 ```{r, eval=FALSE}
 predict_internal = function(task) {
@@ -80,13 +86,34 @@ predict_internal = function(task) {
     }
 ```
 
+## Implementing response
+
+Currently only `surv.parametric` and `surv.svm` can make predictions for the survival time, although documentation in `surv.svm` makes it unclear which model returns a survival time, and as such this is not included for now. Usually, some knowledge of the field is required to return the survival time as it may not be explictly stated in the documentation. The example below is with `surv.parametric`, not that only an AFT model can return `response`, and this is defined as $exp(lp)$.
+
+### Example: AFT Parametric
+
+Implementing `response` in `surv.parametric` is demonstrated below in the corresponding `predict_internal` function.
+
+```{r, eval=FALSE}
+predict_internal = function(task) {
+  pv = self$param_set$get_values(tags = "predict")
+  pred = invoke(predict_survreg, object = self$model, task = task, .args = pv)
+  
+  if(self$param_set$values$type == "aft"){
+    return(PredictionSurv$new(task = task, distr = pred$distr, crank = pred$lp, lp = pred$lp,
+                              response = exp(pred$lp)))
+    
+  }
+}
+```
+
 ## Implementing distr
 
 `distr` implementation is more complex as it will depend on the individual learner. Usually, this will either require the [WeightedDiscrete](https://alan-turing-institute.github.io/distr6/reference/WeightedDiscrete.html) distribution or a custom [Distribution](https://alan-turing-institute.github.io/distr6/articles/webs/custom_distributions.html), although note that in the custom `Distribution`, `ParameterSet`s can usually be ignored. In all cases, these are implemented as [VectorDistribution](https://alan-turing-institute.github.io/distr6/reference/VectorDistribution.html)s. As the majority of survival learners use a discrete baseline estimator, `WeightedDiscrete` implementation is the most common case, below is an example.
 
 ### Example: WeightedDiscrete Implementation - Ranger
 
-The example below demonstrates using the `WeightedDiscrete` distribution in `distr6` to return `distr` in `surv.ranger`. `crank` and `lp` are ignored for now.
+The example below demonstrates using the `WeightedDiscrete` distribution in `distr6` to return `distr` in `surv.ranger`.
 
 ```{r, eval=FALSE}
 predict_internal = function(task) {
@@ -132,11 +159,12 @@ set.seed(1)
 
 ## Implementing crank
 
-The final `predict_type` is `crank`. The `crank` return type was created as many packages return some form of relative risk, or continous ranking ('crank'), without making clear if this a well-defined value (e.g. the linear predictor) or some arbitrary value without meaning that is used solely as a rank. The `crank` return type captures all these possibilities by being simply defined as some continous rank used to represent a relative risk. A `crank` is always returned in `mlr3proba`, and there are three possible ways to derive it:
+The final `predict_type` is `crank`. The `crank` return type was created as many packages return some form of relative risk, or continous ranking ('crank'), without making clear if this a well-defined value (e.g. the linear predictor) or some arbitrary value without meaning that is used solely as a rank. The `crank` return type captures all these possibilities by being simply defined as some continous rank used to represent a relative risk. A `crank` is always returned in `mlr3proba`, and there are four possible ways to derive it, the list below is in order of decreasing priority:
 
 1. If a learner explicitly predicts a continuous rank, then `crank` is this prediction. The only example of this that could be found to-date is `surv.svm`.
 2. If a learner returns an `lp`, and no other ranking, then `crank = lp`.
-3. If a learner returns a `distr` and no `lp`, then `crank = distr$mean()`.
+3. If a learner returns a `response`, and no `lp`, then `crank = response`.
+4. If a learner returns a `distr` and no `response`, then `crank = distr$mean()`.
 
 If a user prefers a different method to estimate the `crank`, they can use the `crankcompositor`.
 
